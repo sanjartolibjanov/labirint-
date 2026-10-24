@@ -36,6 +36,9 @@
   #ov{position:fixed;inset:0;background:rgba(255,255,255,.93);display:none;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:20px}
   #ov h2{margin:0;font-size:28px}
   #ov button{background:#151a33;color:#fff;border:0;border-radius:14px;padding:14px 28px;font-size:17px;font-weight:700}
+  .right{display:flex;align-items:center;gap:8px}
+  #snd{border:0;background:#f1f3fa;border-radius:14px;width:42px;height:38px;font-size:18px;line-height:1;padding:0}
+  #snd.off{opacity:.55}
 </style>
 </head>
 <body>
@@ -43,7 +46,7 @@
   <div id="v-game" class="view">
     <div id="top">
       <div id="hearts">❤️❤️❤️</div>
-      <div id="bal">💰 0 so'm</div>
+      <div class="right"><button id="snd" type="button" aria-label="Ovoz">🔊</button><div id="bal">💰 0 so'm</div></div>
     </div>
     <div id="lvl"></div>
     <div id="wrap"><canvas id="c"></canvas></div>
@@ -151,6 +154,72 @@ function updateUI() {
   document.getElementById('lvl').textContent = level + '-bosqich  •  strelkalar: ' + arrows.filter(a => !a.removed).length;
   if (typeof renderAccount === 'function') renderAccount();
 }
+
+/* ===== OVOZLAR (tashqi fayl kerak emas) ===== */
+let sndOn = true;
+try { sndOn = localStorage.getItem('sound') !== '0'; } catch (e) {}
+let AC = null, lastCoin = 0;
+function ac() {
+  if (!sndOn) return null;
+  if (!AC) {
+    const A = window.AudioContext || window.webkitAudioContext;
+    if (!A) return null;
+    try { AC = new A(); } catch (e) { return null; }
+  }
+  if (AC.state === 'suspended') AC.resume().catch(() => {});
+  return AC;
+}
+function tone(f, dur, type, vol, delay, f2) {
+  const c = ac(); if (!c) return;
+  const t = c.currentTime + (delay || 0);
+  const o = c.createOscillator(), g = c.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(f, t);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(c.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function hiss(dur, vol, freq, delay, freq2) {
+  const c = ac(); if (!c) return;
+  const n = Math.max(1, Math.floor(c.sampleRate * dur));
+  const buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  const s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+  const t = c.currentTime + (delay || 0);
+  f.type = 'bandpass'; f.Q.value = 2; f.frequency.setValueAtTime(freq, t);
+  if (freq2) f.frequency.exponentialRampToValueAtTime(freq2, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.buffer = buf; s.connect(f); f.connect(g); g.connect(c.destination);
+  s.start(t); s.stop(t + dur + 0.02);
+}
+// "viq" — strelka uchib chiqib ketganda
+function sndWhoosh() { tone(600, .13, 'sine', .16, 0, 2600); hiss(.15, .10, 2000, 0, 6000); }
+// balansga pul qo'shilganda — tez sanalgan tangalar va oxirida "ting"
+function sndCoins() {
+  const now = performance.now(); if (now - lastCoin < 70) return; lastCoin = now;
+  [0, .05, .10].forEach((d, i) => tone(1500 + i * 180, .05, 'triangle', .07, .10 + d));
+  tone(1319, .09, 'square', .05, .27);
+  tone(1976, .30, 'sine', .11, .31);
+  tone(2637, .22, 'sine', .05, .31);
+}
+function sndError() { tone(220, .18, 'sawtooth', .10, 0, 110); tone(165, .22, 'square', .06, .05, 90); }
+function sndWin() { [523, 659, 784, 1047].forEach((f, i) => tone(f, .22, 'sine', .12, i * .11)); hiss(.2, .05, 5000, .4); }
+function sndLose() { [392, 330, 262].forEach((f, i) => tone(f, .25, 'triangle', .12, i * .16)); }
+
+const sndBtn = document.getElementById('snd');
+function paintSnd() { sndBtn.textContent = sndOn ? '🔊' : '🔇'; sndBtn.classList.toggle('off', !sndOn); }
+sndBtn.onclick = () => {
+  sndOn = !sndOn;
+  try { localStorage.setItem('sound', sndOn ? '1' : '0'); } catch (e) {}
+  paintSnd();
+  if (sndOn) tone(900, .06, 'square', .06);
+};
+paintSnd();
+// Brauzer ovozni faqat birinchi bosishdan keyin ruxsat beradi
+document.addEventListener('pointerdown', () => ac(), { once: true });
 
 function generate() {
   C = Math.min(7 + level, 12); R = C + 3;
@@ -308,7 +377,7 @@ function onTap(ev) {
   if (!blocker) {
     best.removed = true; best.moving = true; best.t = 0; best.speed = 0;
     best.cells.forEach(c => grid.delete(key(c[0], c[1])));
-    balance += REWARD; saveBalance();
+    balance += REWARD; saveBalance(); sndWhoosh(); sndCoins();
     levelP.then(lv => lv && lv.token ? api('/solve', { token: lv.token }) : null).then(r => {
       if (r && r.ok) { balance = r.balance; saveBalance(); updateUI(); }
       else if (r) syncServer();
@@ -319,7 +388,7 @@ function onTap(ev) {
     if (arrows.every(a => a.removed)) win();
   } else {
     best.flash = .45; blocker.flash = .45;
-    lives--; updateUI();
+    lives--; updateUI(); sndError();
     if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('error');
     if (lives <= 0) lose();
   }
@@ -334,14 +403,14 @@ function showOv(t, s, b, fn) {
   const btn = document.getElementById('ovb'); btn.textContent = b; btn.onclick = () => { ov.style.display = 'none'; over = false; fn(); };
   ov.style.display = 'flex';
 }
-function win() { setTimeout(() => showOv('🎉 Barakalla!', level + '-bosqich tugadi. Balans: ' + fmt(balance) + " so'm", 'Keyingi bosqich', () => {
+function win() { setTimeout(sndWin, 400); setTimeout(() => showOv('🎉 Barakalla!', level + '-bosqich tugadi. Balans: ' + fmt(balance) + " so'm", 'Keyingi bosqich', () => {
   // bosqichni serverga saqlaymiz; yangi bosqich tokeni shundan keyin olinadi (so'rovlar ketma-ket)
   const prev = levelP;
   level++; saveLevel();
   const up = prev.then(lv => lv && lv.token ? api('/levelup', { token: lv.token }) : null);
   start(up);
 }), 700); }
-function lose() { setTimeout(() => showOv('💔 Yurakchalar tugadi', 'Balans saqlandi: ' + fmt(balance) + " so'm", 'Qayta boshlash', () => { start(); }), 500); }
+function lose() { setTimeout(sndLose, 200); setTimeout(() => showOv('💔 Yurakchalar tugadi', 'Balans saqlandi: ' + fmt(balance) + " so'm", 'Qayta boshlash', () => { start(); }), 500); }
 
 /* ===== SOZLAMALAR ===== */
 // Quyidagilar serverdan (bot.py) olinadi, admin paneldan o'zgartiriladi
