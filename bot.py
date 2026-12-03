@@ -44,11 +44,120 @@ PORT = int(os.getenv("PORT", "8080"))
 DEV_MODE = os.getenv("DEV_MODE", "0") == "1"        # faqat brauzerda sinash uchun
 BASE_DIR = Path(__file__).parent
 WEBAPP_DIR = BASE_DIR / "webapp"
-# Ma'lumotlar papkasi: Railway Volume /data ga ulangan bo'lsa baza shu yerda saqlanadi
-# (qayta deploy qilganda o'chib ketmaydi). /data bo'lmasa (kompyuteringizda) loyiha papkasida.
-DATA_DIR = Path(os.getenv("DATA_DIR") or ("/data" if os.path.isdir("/data") else BASE_DIR))
+# Ma'lumotlar papkasi — HAR DOIM Railway Volume ichida (aks holda har deploy'da baza o'chib ketadi).
+# Railway volume ulangan papkani RAILWAY_VOLUME_MOUNT_PATH da o'zi beradi (masalan /data yoki /app/data).
+# DATA_DIR / DB_FILE qiymatlaridagi ko'rinmas belgilar (oxiridagi yangi qator, bo'sh joy) olib tashlanadi.
+_VOL = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip().rstrip("/")
+_dd = (os.getenv("DATA_DIR") or "").strip()
+if _VOL and _dd and not (os.path.abspath(_dd) + os.sep).startswith(os.path.abspath(_VOL) + os.sep):
+    print(f"[DB] DIQQAT: DATA_DIR={_dd!r} volume ({_VOL}) ichida emas — baza har deploy'da o'chib ketardi. "
+          f"Volume ishlatiladi: {_VOL}", flush=True)
+    _dd = ""
+DATA_DIR = Path(_dd or _VOL or ("/data" if os.path.isdir("/data") else BASE_DIR))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = DATA_DIR / os.getenv("DB_FILE", "miniapp.db")
+DB_PATH = DATA_DIR / ((os.getenv("DB_FILE") or "").strip() or "miniapp.db")
+
+
+def _db_users(path) -> int:
+    try:
+        c = sqlite3.connect(str(path), timeout=30)
+        try:
+            return int(c.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        finally:
+            c.close()
+    except Exception:
+        return -1
+
+
+def _find_volume_db():
+    """Bir martalik: kerakli nomdagi baza bo'sh/yo'q bo'lsa — volume ichidagi eng katta bazani (nomida ko'rinmas belgi
+    bo'lsa ham) o'z joyiga qaytaradi. Hozirgi bo'sh baza «….bo'sh-<vaqt>» nomi bilan saqlab qo'yiladi."""
+    cur = _db_users(DB_PATH) if DB_PATH.exists() else -1
+    best, best_n = None, max(cur, 0)
+    root = DATA_DIR
+    for dirpath, dirs, files in os.walk(root):
+        if str(dirpath)[len(str(root)):].count(os.sep) >= 2:
+            dirs[:] = []
+        for f in files:
+            p = Path(dirpath) / f
+            if p == DB_PATH or f == "miniapp-live.db" or f.endswith(("-wal", "-shm", "-journal")) or not f.strip().endswith(".db"):
+                continue
+            n = _db_users(p)
+            if n > best_n:
+                best, best_n = p, n
+    if not best:
+        return
+    if DB_PATH.exists():
+        aside = DB_PATH.with_name(DB_PATH.name + f".bosh-{int(time.time())}")
+        os.replace(DB_PATH, aside)
+        for suf in ("-wal", "-shm"):
+            if os.path.exists(str(DB_PATH) + suf):
+                os.replace(str(DB_PATH) + suf, str(aside) + suf)
+    c = sqlite3.connect(str(best), timeout=30)
+    try:
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        c.close()
+    os.replace(best, DB_PATH)
+    print(f"[DB] VOLUME'DAGI BAZA TIKLANDI: {best.name!r} → {DB_PATH.name} ({best_n} foydalanuvchi)", flush=True)
+
+
+def _merge_live_copy():
+    """Bir martalik qutqarish: deploy'dan OLDIN eski konteynerdagi bazani volume'ga «miniapp-live.db» nomi bilan
+    nusxalagan bo'lsangiz — undagi yangi foydalanuvchilar, so'rovlar va obunalar asosiy bazaga qo'shiladi.
+    Asosiy bazada bor foydalanuvchilarning ma'lumoti (balansi) o'zgarmaydi."""
+    live = DATA_DIR / "miniapp-live.db"
+    if not live.exists() or not DB_PATH.exists():
+        return
+    c = sqlite3.connect(str(DB_PATH), timeout=30, isolation_level=None)
+    moved = 0
+    try:
+        c.execute("ATTACH DATABASE ? AS n", (str(live),))
+        c.execute("BEGIN IMMEDIATE")
+        cols = lambda d, t: [r[1] for r in c.execute(f"PRAGMA {d}.table_info({t})")]
+        has = lambda t: c.execute("SELECT 1 FROM n.sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()
+        new_ids = [r[0] for r in c.execute("SELECT id FROM n.users WHERE id NOT IN (SELECT id FROM main.users)")]
+        moved = len(new_ids)
+        uc = [x for x in cols("n", "users") if x in cols("main", "users")]
+        c.execute(f"INSERT INTO main.users({','.join(uc)}) SELECT {','.join(uc)} FROM n.users WHERE id NOT IN (SELECT id FROM main.users)")
+        if new_ids:  # yangi kelganlarni taklif qilgan eski foydalanuvchilarga do'st va mukofot
+            r = c.execute("SELECT value FROM main.settings WHERE key='ref_reward'").fetchone()
+            rr = int(r[0]) if r else DEFAULTS["ref_reward"]
+            c.execute("CREATE TEMP TABLE _new(id INTEGER PRIMARY KEY)")
+            c.executemany("INSERT INTO _new VALUES (?)", [(i,) for i in new_ids])
+            c.execute("UPDATE main.users SET friends = friends + (SELECT COUNT(*) FROM n.users x JOIN _new ON _new.id=x.id WHERE x.ref_by=main.users.id), "
+                      "balance = balance + ? * (SELECT COUNT(*) FROM n.users x JOIN _new ON _new.id=x.id WHERE x.ref_by=main.users.id) "
+                      "WHERE id IN (SELECT ref_by FROM n.users x JOIN _new ON _new.id=x.id) AND id NOT IN (SELECT id FROM _new)", (rr,))
+        if has("withdrawals"):
+            wc = [x for x in cols("n", "withdrawals") if x != "id" and x in cols("main", "withdrawals")]
+            c.execute(f"INSERT INTO main.withdrawals({','.join(wc)}) SELECT {','.join(wc)} FROM n.withdrawals w "
+                      "WHERE NOT EXISTS (SELECT 1 FROM main.withdrawals m WHERE m.user_id=w.user_id AND m.created=w.created)")
+        for t in ("join_requests", "user_subs"):
+            if has(t):
+                tc = [x for x in cols("n", t) if x in cols("main", t)]
+                c.execute(f"INSERT OR IGNORE INTO main.{t}({','.join(tc)}) SELECT {','.join(tc)} FROM n.{t}")
+        c.execute("COMMIT")
+    except Exception as e:
+        try:
+            c.execute("ROLLBACK")
+        except Exception:
+            pass
+        print(f"[DB] miniapp-live.db ni qo'shishda xato: {e}", flush=True)
+        return
+    finally:
+        c.close()
+    os.replace(live, live.with_name(f"miniapp-live.qoshildi-{int(time.time())}.db.bak"))
+    print(f"[DB] miniapp-live.db qo'shildi: {moved} ta yangi foydalanuvchi ko'chirildi", flush=True)
+
+
+if _VOL:
+    try:
+        _find_volume_db()
+        _merge_live_copy()
+    except Exception as _e:
+        print(f"[DB] volume tekshiruvida xato: {_e}", flush=True)
+print(f"[DB] Baza: {DB_PATH} | Volume: {_VOL or 'ULANMAGAN — baza har deployda o‘chadi!'} | "
+      f"foydalanuvchilar: {_db_users(DB_PATH) if DB_PATH.exists() else 'yangi baza'}", flush=True)
 
 if not BOT_TOKEN:
     raise SystemExit(".env faylida BOT_TOKEN yo'q")
