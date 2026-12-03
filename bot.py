@@ -170,6 +170,30 @@ dp = Dispatcher()
 BOT_USERNAME = ""
 
 # ----------------------------------------------------------------- DB
+
+# ----------------------------------------------------------------- zaxiradan tiklash (bot qayta ishga tushganda)
+RESTORE_PENDING = Path(str(DB_PATH) + ".tiklash")   # /tiklash tasdiqlanganda tayyorlanadi
+
+
+def _apply_pending_restore():
+    if not RESTORE_PENDING.exists():
+        return
+    try:
+        if DB_PATH.exists():
+            for suf in ("", "-wal", "-shm"):
+                if os.path.exists(str(DB_PATH) + suf):
+                    import shutil as _sh
+                    _sh.copy2(str(DB_PATH) + suf, str(DB_PATH) + ".tiklashdan-oldin" + suf)
+        for suf in ("-wal", "-shm"):  # eski bazaning WAL fayllari yangi bazaga tegishli emas
+            if os.path.exists(str(DB_PATH) + suf):
+                os.remove(str(DB_PATH) + suf)
+        os.replace(RESTORE_PENDING, DB_PATH)
+        print("[DB] Baza zaxiradan tiklandi", flush=True)
+    except Exception as e:
+        print(f"[DB] Tiklashda xato: {e}", flush=True)
+
+
+_apply_pending_restore()
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 
@@ -215,6 +239,13 @@ def init_db():
         db.execute("ALTER TABLE users ADD COLUMN friends_used INTEGER NOT NULL DEFAULT 0")
     if "level" not in ucols:
         db.execute("ALTER TABLE users ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
+    if "remind_bonus_given" not in ucols:  # eslatma bonusi berilgan vaqt (har kimga bir marta)
+        db.execute("ALTER TABLE users ADD COLUMN remind_bonus_given INTEGER")
+    db.execute("""CREATE TABLE IF NOT EXISTS remind_slots(
+        day TEXT NOT NULL, slot TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0,
+        blocked INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+        bonus_users INTEGER NOT NULL DEFAULT 0, bonus_sum INTEGER NOT NULL DEFAULT 0, late INTEGER NOT NULL DEFAULT 0,
+        started INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, slot))""")
     wcols = {r["name"] for r in db.execute("PRAGMA table_info(withdrawals)")}
     if "used" not in wcols:
         db.execute("ALTER TABLE withdrawals ADD COLUMN used INTEGER NOT NULL DEFAULT 0")
@@ -422,13 +453,15 @@ SET_NAMES = {"reward": "🎯 Strelka mukofoti",
 
 
 def admin_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+    web_row = [[InlineKeyboardButton(text="🖥 Web admin panel", web_app=WebAppInfo(url=f"{WEBAPP_URL}/admin"))]] if WEBAPP_URL else []
+    return InlineKeyboardMarkup(inline_keyboard=web_row + [
         [InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats"),
          InlineKeyboardButton(text="📢 Reklama", callback_data="adm:ads")],
         [InlineKeyboardButton(text="⚙️ Sozlamalar", callback_data="adm:set"),
          InlineKeyboardButton(text="💸 To'lov so'rovlari", callback_data="adm:wd")],
         [InlineKeyboardButton(text="📣 Majburiy obuna", callback_data="adm:subs")],
-        [InlineKeyboardButton(text="📤 Yechib olish arizasi", callback_data="adm:wdch")]])
+        [InlineKeyboardButton(text="📤 Yechib olish arizasi", callback_data="adm:wdch")],
+        [InlineKeyboardButton(text="💾 Zaxira nusxa", callback_data="bk:view")]])
 
 
 def back_kb() -> InlineKeyboardMarkup:
@@ -504,32 +537,7 @@ async def ads_got(m: Message, state: FSMContext):
                    reply_to_message_id=m.message_id)
 
 
-async def copy_to(uid: int, src_chat: int, src_msg: int, kb):
-    while True:
-        try:
-            await bot.copy_message(uid, src_chat, src_msg, reply_markup=kb)
-            return
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
-
-
-async def run_broadcast(src_chat: int, src_msg: int, with_button: bool):
-    ids = [r[0] for r in db.execute("SELECT id FROM users WHERE blocked=0")]
-    kb = play_kb() if with_button else None
-    ok = fail = 0
-    for uid in ids:
-        try:
-            await copy_to(uid, src_chat, src_msg, kb)
-            ok += 1
-        except TelegramForbiddenError:
-            db.execute("UPDATE users SET blocked=1 WHERE id=?", (uid,))
-            db.commit()
-            fail += 1
-        except Exception as e:
-            log.warning("broadcast %s: %s", uid, e)
-            fail += 1
-        await asyncio.sleep(0.05)      # ~20 xabar/soniya, Telegram limitidan past
-    await bot.send_message(src_chat, f"📢 Reklama yuborildi.\n✅ Yetkazildi: <b>{ok}</b>\n❌ Xato/bloklagan: <b>{fail}</b>")
+# run_broadcast — pastda («REKLAMA (tez, parallel)» bo'limi): ~20 xabar/soniya, eslatma bilan bir vaqtda ketmaydi.
 
 
 @admin.callback_query(Ads.confirm, F.data.startswith("ads:go:"))
@@ -940,6 +948,626 @@ async def wdch_chat(m: Message, state: FSMContext):
     await m.answer(await wdch_text(), reply_markup=wdch_kb())
 
 
+# ================================================================ ZAXIRA NUSXA (yopiq kanalga avtomatik + /tiklash)
+# Botni yopiq kanalga admin qilasiz → bot sizga «💾 Zaxira kanali qilib ulash» tugmasini yuboradi.
+# Ulanishi bilan darhol to'liq zaxira, keyin har 6 soatda (admin panel → 💾 Zaxira) yangisi kanalga tushadi; eskilari qoladi.
+# Zaxira: bazaning izchil nusxasi → .tar.gz (19 MB li qismlar: .001, .002 …) + ko'rish uchun Excel jadvali.
+# Tiklash: /tiklash → zaxiraning barcha qismlarini forward qiling → «Tiklash» → bot qayta ishga tushib, bazani almashtiradi.
+import io as _io
+import re
+import shutil
+import tarfile
+import tempfile
+from aiogram.types import BufferedInputFile
+
+BACKUP_NAME = "labirint"
+BACKUP_PART = max(1, min(19, int(os.getenv("BACKUP_PART_MB", "19") or 19))) * 1024 * 1024  # bot 20 MB dan kattasini yuklab ololmaydi
+BACKUP_HOURS = [1, 3, 6, 12, 24]
+BACKUP_RUNNING = False
+RESTORE_SESSIONS = {}  # {"dir", "sets": {base: {"total", "files": {idx: path}}}, "ready"}
+bk = Router()
+
+
+def _bget(key: str, default: str = "") -> str:
+    r = db.execute("SELECT value FROM settings WHERE key=?", ("bk_" + key,)).fetchone()
+    return r["value"] if r else default
+
+
+def _bset(key: str, value) -> None:
+    db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               ("bk_" + key, str(value)))
+    db.commit()
+
+
+def _bk_stamp(ts): return time.strftime("%Y-%m-%d_%H-%M", time.gmtime(ts + 5 * 3600))
+def _bk_when(ts): return time.strftime("%d.%m.%Y %H:%M", time.gmtime(int(ts or 0) + 5 * 3600))
+def _bk_num(n): return f"{int(n):,}".replace(",", " ")
+
+
+def _bk_hours() -> int:
+    try:
+        h = int(_bget("hours", "6"))
+    except ValueError:
+        h = 6
+    return h if h in BACKUP_HOURS else 6
+
+
+def _bk_last():
+    try:
+        v = json.loads(_bget("last", "") or "null")
+    except ValueError:
+        v = None
+    return v if isinstance(v, dict) else None
+
+
+# ---------- Excel jadvali (.xlsx) — tiklash uchun emas, ko'rish uchun ----------
+_XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_XL_STATUS = {"pending": "Kutilmoqda", "paid": "To‘landi", "rejected": "Rad etildi"}
+_XL_STYLES = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    '<numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0"/><numFmt numFmtId="165" formatCode="dd.mm.yyyy hh:mm"/></numFmts>'
+    '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+    '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>'
+    '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+    '<fill><patternFill patternType="solid"><fgColor rgb="FF2F6FB0"/><bgColor indexed="64"/></patternFill></fill></fills>'
+    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    '<cellXfs count="6">'
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+    '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>'
+    '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+    '<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left"/></xf>'
+    '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left"/></xf>'
+    '<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+    '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
+# ustun turlari: t=matn, n=summa (1 250 000), i=ID (oddiy raqam), d=sana, s=matn (karta)
+_XL_STYLE_ID = {"t": 0, "n": 2, "i": 3, "d": 4, "s": 5}
+
+
+def _xl_col(i):
+    s = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _xl_esc(v):
+    s = _XML_BAD.sub("", str(v))
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _xl_date(v):
+    """Unix vaqt (soniya) → Excel sana raqami (Toshkent vaqti, UTC+5)."""
+    try:
+        t = int(v or 0)
+    except (TypeError, ValueError):
+        return None
+    if t <= 0:
+        return None
+    return (t + 5 * 3600) / 86400 + 25569
+
+
+def _xl_sheet(z, name, cols, rows):
+    """cols: [(sarlavha, tur, kenglik)]; rows: qiymatlar ro'yxati (generator) — faylga oqim bilan yoziladi."""
+    with z.open(name, "w", force_zip64=True) as f:
+        w = lambda s: f.write(s.encode("utf-8"))
+        w('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+          '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+          '</sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>')
+        w("".join(f'<col min="{i + 1}" max="{i + 1}" width="{c[2]}" customWidth="1"/>' for i, c in enumerate(cols)))
+        w('</cols><sheetData><row r="1" ht="32" customHeight="1">')
+        w("".join(f'<c r="{_xl_col(i)}1" t="inlineStr" s="1"><is><t>{_xl_esc(c[0])}</t></is></c>' for i, c in enumerate(cols)))
+        w("</row>")
+        letters = [_xl_col(i) for i in range(len(cols))]
+        n = 1
+        buf = []
+        for row in rows:
+            n += 1
+            cells = []
+            for i, v in enumerate(row):
+                kind = cols[i][1]
+                ref = f"{letters[i]}{n}"
+                if v is None or v == "":
+                    continue
+                if kind in ("n", "i"):
+                    try:
+                        cells.append(f'<c r="{ref}" s="{_XL_STYLE_ID[kind]}"><v>{int(v)}</v></c>')
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                elif kind == "d":
+                    x = _xl_date(v)
+                    if x is not None:
+                        cells.append(f'<c r="{ref}" s="4"><v>{x:.10f}</v></c>')
+                        continue
+                cells.append(f'<c r="{ref}" t="inlineStr" s="{5 if kind == "s" else 0}"><is><t xml:space="preserve">{_xl_esc(v)}</t></is></c>')
+            buf.append(f'<row r="{n}">{"".join(cells)}</row>')
+            if len(buf) >= 2000:
+                w("".join(buf))
+                buf = []
+        w("".join(buf))
+        w(f'</sheetData><autoFilter ref="A1:{letters[-1]}{max(n, 2)}"/></worksheet>')
+    return n - 1
+
+
+def _xl_write(path, sheets):
+    """sheets: [(varaq nomi, cols, rows)] → .xlsx (qo'shimcha kutubxonasiz)."""
+    import zipfile
+    ns = "http://schemas.openxmlformats.org"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("[Content_Types].xml",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   f'<Types xmlns="{ns}/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                   '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                   + "".join(f'<Override PartName="/xl/worksheets/sheet{i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                             for i in range(len(sheets))) + '</Types>')
+        z.writestr("_rels/.rels",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   f'<Relationships xmlns="{ns}/package/2006/relationships">'
+                   f'<Relationship Id="rId1" Type="{ns}/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        z.writestr("xl/workbook.xml",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   f'<workbook xmlns="{ns}/spreadsheetml/2006/main" xmlns:r="{ns}/officeDocument/2006/relationships"><sheets>'
+                   + "".join(f'<sheet name="{_xl_esc(s[0])}" sheetId="{i + 1}" r:id="rId{i + 1}"/>' for i, s in enumerate(sheets))
+                   + '</sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   f'<Relationships xmlns="{ns}/package/2006/relationships">'
+                   + "".join(f'<Relationship Id="rId{i + 1}" Type="{ns}/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i + 1}.xml"/>'
+                             for i in range(len(sheets)))
+                   + f'<Relationship Id="rId{len(sheets) + 1}" Type="{ns}/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
+        z.writestr("xl/styles.xml", _XL_STYLES)
+        counts = [_xl_sheet(z, f"xl/worksheets/sheet{i + 1}.xml", s[1], s[2]) for i, s in enumerate(sheets)]
+    return counts
+
+
+
+
+def _bk_excel(snap, work, ts):
+    c = sqlite3.connect(snap)
+    c.row_factory = sqlite3.Row
+    try:
+        uc = {r[1] for r in c.execute("PRAGMA table_info(users)")}
+        col = lambda n: n if n in uc else f"NULL AS {n}"
+
+        def users():
+            for r in c.execute(f"SELECT id,{col('name')},{col('username')},{col('balance')},{col('friends')},{col('solved')},{col('level')},"
+                               f"{col('ref_by')},{col('created')},{col('last_seen')},{col('blocked')} FROM users ORDER BY rowid"):
+                yield [r["id"], r["name"] or "", "@" + r["username"] if r["username"] else "", int(r["balance"] or 0), int(r["friends"] or 0),
+                       int(r["solved"] or 0), int(r["level"] or 0), r["ref_by"] or "", r["created"] or None, r["last_seen"] or None,
+                       "ha" if r["blocked"] else "yo‘q"]
+
+        def pays():
+            for r in c.execute("SELECT w.id,w.user_id,w.card,w.amount,w.status,w.created,u.name,u.username FROM withdrawals w "
+                               "LEFT JOIN users u ON u.id=w.user_id ORDER BY w.id DESC"):
+                yield [r["id"], r["user_id"], r["name"] or "", "@" + r["username"] if r["username"] else "", r["card"] or "",
+                       int(r["amount"] or 0), _XL_STATUS.get(r["status"], r["status"]), r["created"] or None]
+
+        path = os.path.join(work, f"{BACKUP_NAME}-royxat-{_bk_stamp(ts)}.xlsx")
+        _xl_write(path, [
+            ("Obunachilar", [("ID", "i", 13), ("Ism", "t", 24), ("Username", "t", 20), ("Balans (so‘m)", "n", 14), ("Do‘stlar", "i", 9),
+                             ("Yechgan", "i", 9), ("Daraja", "i", 8), ("Kim taklif qilgan (ID)", "i", 14), ("Qo‘shilgan", "d", 17),
+                             ("Oxirgi faollik", "d", 17), ("Botni bloklagan", "t", 11)], users()),
+            ("To‘lovlar", [("№", "i", 7), ("Foydalanuvchi ID", "i", 13), ("Ism", "t", 24), ("Username", "t", 20), ("Karta", "s", 21),
+                           ("Summa (so‘m)", "n", 14), ("Holat", "t", 13), ("So‘ralgan", "d", 17)], pays()),
+        ])
+    finally:
+        c.close()
+    return path
+
+
+def _bk_build(work, ts):
+    """Bazaning izchil nusxasi (SQLite backup API — bot ishlab turganda ham buzilmaydi) → .tar.gz → qismlar."""
+    snap = os.path.join(work, "miniapp.db")
+    src = sqlite3.connect(str(DB_PATH), timeout=60)
+    dst = sqlite3.connect(snap)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    c = sqlite3.connect(snap)
+    try:
+        users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        c.close()
+    man = json.dumps({"bot": BACKUP_NAME, "version": 1, "created_at": ts, "users": users, "file": "miniapp.db"},
+                     ensure_ascii=False, indent=2).encode()
+    arch = os.path.join(work, f"{BACKUP_NAME}-zaxira-{_bk_stamp(ts)}.tar.gz")
+    with tarfile.open(arch, "w:gz", compresslevel=6) as t:
+        ti = tarfile.TarInfo("manifest.json")
+        ti.size = len(man)
+        ti.mtime = ts
+        t.addfile(ti, _io.BytesIO(man))
+        t.add(snap, arcname="miniapp.db")
+    try:
+        xl = _bk_excel(snap, work, ts)
+    except Exception as e:
+        log.warning("Zaxira: Excel jadvali tayyorlanmadi: %s", e)
+        xl = None
+    os.remove(snap)
+    size = os.path.getsize(arch)
+    if size <= BACKUP_PART:
+        return [arch], size, users, xl
+    parts = []
+    with open(arch, "rb") as f:
+        i = 0
+        while True:
+            chunk = f.read(BACKUP_PART)
+            if not chunk:
+                break
+            i += 1
+            p = f"{arch}.{i:03d}"
+            with open(p, "wb") as o:
+                o.write(chunk)
+            parts.append(p)
+    os.remove(arch)
+    return parts, size, users, xl
+
+
+async def _bk_send(chat, path, caption):
+    data = await asyncio.to_thread(lambda: open(path, "rb").read())
+    for _ in range(4):
+        try:
+            return await bot.send_document(chat, BufferedInputFile(data, filename=os.path.basename(path)), caption=caption,
+                                           request_timeout=300)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(int(e.retry_after) + 1)
+    raise RuntimeError("Telegram juda tez deb rad etdi, keyinroq qayta urinib ko'ring")
+
+
+class BackupError(Exception):
+    pass
+
+
+async def backup_run(reason="auto"):
+    global BACKUP_RUNNING
+    chat = _bget("chat")
+    if BACKUP_RUNNING:
+        raise BackupError("Zaxira olinmoqda, biroz kuting")
+    if not chat:
+        raise BackupError("Zaxira kanali ulanmagan")
+    BACKUP_RUNNING = True
+    ts = int(time.time())
+    t0 = time.monotonic()
+    work = tempfile.mkdtemp(prefix="zaxira-")
+    try:
+        parts, size, users, xl = await asyncio.to_thread(_bk_build, work, ts)
+        n = len(parts)
+        for i, p in enumerate(parts):
+            head = (f"💾 <b>Zaxira: {BACKUP_NAME}</b>\n🕒 {_bk_when(ts)} (O'zbekiston vaqti)\n"
+                    f"👥 {_bk_num(users)} foydalanuvchi · {size / 1048576:.1f} MB\n") if i == 0 else ""
+            cap = head + (f"📦 Qism {i + 1}/{n}" if n > 1 else "📦 Bitta fayl")
+            if i == 0:
+                cap += "\n\nTiklash: botga /tiklash yozing va shu zaxiraning barcha qismlarini forward qiling."
+            await _bk_send(chat, p, cap)
+        note = ""
+        if xl and os.path.getsize(xl) <= 49 * 1024 * 1024:
+            try:
+                await _bk_send(chat, xl, f"📊 <b>Excel jadvali</b> — {BACKUP_NAME}\nIchida 2 varaq: «Obunachilar» va «To‘lovlar». "
+                                         "Telefonda ham, kompyuterda ham ochiladi.\n\nBu fayl tiklash uchun emas — tiklashda yuqoridagi zaxira arxivini forward qiling.")
+            except Exception as e:
+                note = f"Excel jadvali yuborilmadi: {e}"
+        elif xl:
+            note = "Excel jadvali juda katta (49 MB dan ortiq), yuborilmadi"
+        last = {"at": ts, "ok": True, "users": users, "size": size, "parts": n, "reason": reason,
+                "sec": round(time.monotonic() - t0), "note": note}
+        _bset("last", json.dumps(last, ensure_ascii=False))
+        log.info("Zaxira kanalga yuborildi: %s foydalanuvchi, %.1f MB, %s qism", users, size / 1048576, n)
+        return last
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        _bset("last", json.dumps({"at": ts, "ok": False, "error": msg, "reason": reason}, ensure_ascii=False))
+        log.warning("Zaxira olinmadi: %s", msg)
+        try:
+            await bot.send_message(ADMIN_ID, f"⚠️ <b>Zaxira olinmadi</b>\n{esc(msg)}\n\nBot zaxira kanalida admin ekanini tekshiring.")
+        except Exception:
+            pass
+        raise BackupError(msg)
+    finally:
+        BACKUP_RUNNING = False
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def backup_loop():
+    await asyncio.sleep(60)
+    while True:
+        try:
+            if _bget("chat") and _bget("on", "1") == "1" and not BACKUP_RUNNING:
+                last = _bk_last() or {}
+                wait = 30 * 60 if last.get("ok") is False else _bk_hours() * 3600  # xato bo'lsa — 30 daqiqadan keyin qayta
+                if time.time() - int(last.get("at") or 0) >= wait:
+                    try:
+                        await backup_run("auto")
+                    except BackupError:
+                        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Zaxira jadvali xatosi")
+        await asyncio.sleep(60)
+
+
+async def backup_link(chat_id):
+    try:
+        m = await bot.send_message(int(chat_id), f"✅ Bu kanal <b>{BACKUP_NAME}</b> botining zaxira kanali qilib ulandi.\n"
+                                                 f"Har {_bk_hours()} soatda bu yerga bazaning to'liq zaxirasi tushadi.")
+    except Exception as e:
+        raise BackupError(f"Kanalga yozib bo'lmadi: {e}. Botni kanalga admin qilib qo'shing.")
+    _bset("chat", str(m.chat.id))
+    _bset("title", m.chat.title or "")
+    _bset("on", "1")
+
+    async def first():
+        await asyncio.sleep(2)
+        try:
+            await backup_run("ulandi")  # birinchi to'liq zaxira darhol
+        except BackupError:
+            pass
+    asyncio.create_task(first())
+
+
+def backup_text() -> str:
+    last, chat, on = _bk_last(), _bget("chat"), _bget("on", "1") == "1"
+    if BACKUP_RUNNING:
+        state = "⏳ Zaxira olinmoqda…"
+    elif not chat:
+        state = "🔴 Kanal ulanmagan"
+    elif not on:
+        state = "⏸ O'chirilgan"
+    elif last and last.get("ok") is False:
+        state = "⚠️ Oxirgi zaxira xato bo'ldi"
+    else:
+        state = "🟢 Ishlayapti"
+    if last and last.get("ok"):
+        lt = f"{_bk_when(last['at'])} · {_bk_num(last['users'])} foydalanuvchi · {last['size'] / 1048576:.1f} MB · {last['parts']} qism"
+    elif last:
+        lt = f"{_bk_when(last['at'])} · xato: {esc(last.get('error', ''))}"
+    else:
+        lt = "—"
+    nxt = "—"
+    if chat and on:
+        nt = int(last["at"]) + _bk_hours() * 3600 if last and last.get("at") else int(time.time())
+        nxt = "1 daqiqa ichida" if nt <= time.time() + 60 else _bk_when(nt)
+    return (f"💾 <b>Zaxira nusxa</b> — {state}\n\n"
+            f"Kanal: <b>{esc(_bget('title') or chat) if chat else 'ulanmagan'}</b>\n"
+            f"Har <b>{_bk_hours()}</b> soatda\nOxirgi: {lt}\nKeyingi: {nxt}\n\n"
+            + ("" if chat else "Ulash: yopiq kanal oching va botni unga <b>admin</b> qiling — bot «💾 Zaxira kanali qilib ulash» tugmasini yuboradi "
+                              "(bot allaqachon admin bo'lsa — adminlikdan olib, qayta admin qiling).\n\n")
+            + "Har zaxirada kanalga arxiv va Excel jadvali tushadi, eskilari qoladi.\n"
+              "Tiklash: /tiklash → arxivning barcha qismlarini forward qiling.\n\n"
+              "⚠️ Kanal yopiq bo'lsin: ichida obunachilar va karta raqamlari bor.")
+
+
+def backup_kb() -> InlineKeyboardMarkup:
+    chat, on, h = _bget("chat"), _bget("on", "1") == "1", _bk_hours()
+    rows = []
+    if chat:
+        rows.append([InlineKeyboardButton(text="💾 Hozir zaxira olish", callback_data="bk:run")])
+        rows.append([InlineKeyboardButton(text=("⏸ O'chirish" if on else "▶️ Yoqish"), callback_data="bk:toggle")])
+        rows.append([InlineKeyboardButton(text=(f"• {x} soat •" if x == h else f"{x} soat"), callback_data=f"bk:h:{x}") for x in BACKUP_HOURS])
+        rows.append([InlineKeyboardButton(text="✖ Kanalni uzish", callback_data="bk:unlink")])
+    rows.append([InlineKeyboardButton(text="🔄 Yangilash", callback_data="bk:view"),
+                 InlineKeyboardButton(text="⬅️ Orqaga", callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@bk.my_chat_member(F.chat.type == "channel")
+async def bk_my_chat_member(upd):
+    chat = upd.chat
+    st = getattr(upd.new_chat_member.status, "value", upd.new_chat_member.status)
+    cur = _bget("chat")
+    if st == "administrator":
+        if cur and str(cur) == str(chat.id):
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💾 Zaxira kanali qilib ulash", callback_data=f"bk:link:{chat.id}")]])
+        try:
+            await bot.send_message(ADMIN_ID, f"🤖 Bot <b>{esc(chat.title or 'kanal')}</b> ga admin qilindi.\n\n"
+                                             f"Shu kanalni <b>zaxira kanali</b> qilaymi? Darhol bazaning to'liq zaxirasi, keyin har {_bk_hours()} soatda "
+                                             "yangisi shu kanalga tushadi.\n⚠️ Kanal yopiq bo'lsin: zaxirada obunachilar ma'lumotlari bor.\n\n"
+                                             "<i>(Agar bu kanalni majburiy obuna yoki arizalar uchun qo'shgan bo'lsangiz — bu xabarga e'tibor bermang.)</i>",
+                                   reply_markup=kb)
+        except Exception:
+            pass
+    elif cur and str(cur) == str(chat.id):
+        try:
+            await bot.send_message(ADMIN_ID, f"⚠️ Bot zaxira kanalidan (<b>{esc(chat.title or '')}</b>) chiqarildi yoki adminlikdan olindi. "
+                                             "Zaxira yuborilmaydi — botni qayta admin qiling.")
+        except Exception:
+            pass
+
+
+def _in_restore(m: Message) -> bool:
+    return bool(m.from_user and m.from_user.id == ADMIN_ID and RESTORE_SESSIONS)
+
+
+@bk.message(Command("zaxira"), F.from_user.id == ADMIN_ID)
+async def bk_cmd_backup(m: Message):
+    await m.answer("💾 Zaxira olinmoqda…")
+    try:
+        r = await backup_run("qo'lda")
+        await m.answer(f"✅ Zaxira kanalga yuborildi ({r['parts']} qism, {_bk_num(r['users'])} foydalanuvchi).")
+    except BackupError as e:
+        await m.answer(f"❌ {esc(str(e))}")
+
+
+@bk.message(Command("tiklash"), F.from_user.id == ADMIN_ID)
+async def bk_cmd_restore(m: Message):
+    for ses in RESTORE_SESSIONS.values():
+        shutil.rmtree(ses["dir"], ignore_errors=True)
+    RESTORE_SESSIONS.clear()
+    RESTORE_SESSIONS[ADMIN_ID] = {"dir": tempfile.mkdtemp(prefix="tiklash-"), "sets": {}, "ready": None}
+    await m.answer("♻️ <b>Zaxiradan tiklash</b>\n\nZaxira kanalidan kerakli zaxiraning <b>barcha qismlarini</b> shu yerga forward qiling "
+                   "(…tar.gz yoki …tar.gz.001, .002 …).\nHammasi kelgach, tiklashni tasdiqlashni so'rayman.\n\nBekor qilish: /bekor")
+
+
+@bk.message(Command("bekor"), _in_restore)
+async def bk_cmd_cancel(m: Message):
+    for ses in RESTORE_SESSIONS.values():
+        shutil.rmtree(ses["dir"], ignore_errors=True)
+    RESTORE_SESSIONS.clear()
+    await m.answer("Tiklash bekor qilindi.")
+
+
+def _bk_part_info(name, caption):
+    cap = re.search(r"Qism\s+(\d+)\s*/\s*(\d+)", caption or "", re.I)
+    mm = re.fullmatch(r"(.+\.tar\.gz)\.(\d{3})", name or "")
+    if mm:
+        return mm.group(1), int(mm.group(2)), int(cap.group(2)) if cap else 0
+    mm = re.fullmatch(r"(.+\.tar\.gz)", name or "")
+    if mm:
+        return mm.group(1), 1, 1
+    return None
+
+
+def _bk_prepare(ses_dir, files):
+    arch = os.path.join(ses_dir, "zaxira.tar.gz")
+    with open(arch, "wb") as o:
+        for i in sorted(files):
+            with open(files[i], "rb") as f:
+                shutil.copyfileobj(f, o, 4 * 1024 * 1024)
+    out = os.path.join(ses_dir, "ochilgan")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    with tarfile.open(arch, "r:gz") as t:
+        members = {x.name: x for x in t.getmembers() if x.isfile()}
+        if "manifest.json" not in members or "miniapp.db" not in members:
+            raise ValueError("Bu arxiv shu botning zaxirasi emas")
+        man = json.loads(t.extractfile(members["manifest.json"]).read().decode())
+        if man.get("bot") != BACKUP_NAME:
+            raise ValueError(f"Bu «{man.get('bot') or 'boshqa'}» botining zaxirasi, «{BACKUP_NAME}» niki emas")
+        with t.extractfile(members["miniapp.db"]) as s_, open(os.path.join(out, "miniapp.db"), "wb") as d_:
+            shutil.copyfileobj(s_, d_, 4 * 1024 * 1024)
+    os.remove(arch)
+    c = sqlite3.connect(os.path.join(out, "miniapp.db"))
+    try:
+        if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise ValueError("Zaxiradagi baza buzilgan")
+        man["users"] = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        c.close()
+    return os.path.join(out, "miniapp.db"), man
+
+
+async def _bk_try_prepare(m: Message, ses, s):
+    idx = sorted(s["files"])
+    for i, n in enumerate(idx, 1):
+        if n != i:
+            return await m.answer(f"❌ {i}-qism yetishmayapti. Uni ham forward qiling.")
+    try:
+        dbp, man = await asyncio.to_thread(_bk_prepare, ses["dir"], s["files"])
+    except Exception as e:
+        return await m.answer(f"❌ Zaxirani ochib bo'lmadi: {esc(str(e))}")
+    ses["ready"] = dbp
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Tiklash", callback_data="bk:restore"),
+                                                InlineKeyboardButton(text="Bekor", callback_data="bk:cancel")]])
+    await m.answer(f"♻️ <b>Zaxira tayyor</b>\n\nBot: {esc(str(man.get('bot', '')))}\n🕒 {_bk_when(man.get('created_at', 0))}\n"
+                   f"👥 {_bk_num(man['users'])} foydalanuvchi\n\n"
+                   "⚠️ Hozirgi baza shu zaxira bilan <b>almashtiriladi</b> (hozirgisi …tiklashdan-oldin nomi bilan saqlab qo'yiladi). "
+                   "Bot qayta ishga tushadi.", reply_markup=kb)
+
+
+@bk.message(F.document, _in_restore)
+async def bk_restore_file(m: Message):
+    ses = RESTORE_SESSIONS[ADMIN_ID]
+    info = _bk_part_info(m.document.file_name, m.caption)
+    if not info:
+        return await m.answer("Bu zaxira fayli emas. Nomi …tar.gz yoki …tar.gz.001 bo'lishi kerak.")
+    if (m.document.file_size or 0) > 20 * 1024 * 1024:
+        return await m.answer("Fayl 20 MB dan katta — Telegram bot uni yuklab ololmaydi.")
+    base, idx, total = info
+    s = ses["sets"].setdefault(base, {"total": 0, "files": {}})
+    ses["last"] = base
+    if total:
+        s["total"] = total
+    dest = os.path.join(ses["dir"], f"{base}.{idx:03d}")
+    try:
+        await bot.download(m.document, destination=dest)
+    except Exception as e:
+        return await m.answer(f"❌ Faylni yuklab bo'lmadi: {esc(str(e))}")
+    s["files"][idx] = dest
+    have = len(s["files"])
+    if s["total"] and have >= s["total"]:
+        return await _bk_try_prepare(m, ses, s)
+    kb = None if s["total"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Hammasi yuborildi", callback_data="bk:ready")]])
+    await m.answer(f"📥 {idx}-qism qabul qilindi ({have}{'/' + str(s['total']) if s['total'] else ''})."
+                   + ("" if s["total"] else "\nHammasini yuborgach, pastdagi tugmani bosing."), reply_markup=kb)
+
+
+@bk.callback_query(F.data.startswith("bk:"))
+async def bk_callback(c: CallbackQuery):
+    if not c.from_user or c.from_user.id != ADMIN_ID:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    data = c.data or ""
+    mm = re.fullmatch(r"bk:link:(-?\d+)", data)
+    if mm:
+        try:
+            await backup_link(mm.group(1))
+            await c.answer("✅ Zaxira kanali ulandi. Birinchi to'liq zaxira hozir yuboriladi.", show_alert=True)
+            try:
+                await c.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+        except BackupError as e:
+            await c.answer(str(e)[:190], show_alert=True)
+        return
+    if data in ("bk:view", "bk:toggle", "bk:unlink", "bk:run") or data.startswith("bk:h:"):
+        if data == "bk:toggle":
+            _bset("on", "0" if _bget("on", "1") == "1" else "1")
+        elif data == "bk:unlink":
+            _bset("chat", "")
+            _bset("title", "")
+        elif data.startswith("bk:h:") and data[5:].isdigit() and int(data[5:]) in BACKUP_HOURS:
+            _bset("hours", int(data[5:]))
+        elif data == "bk:run":
+            if BACKUP_RUNNING:
+                return await c.answer("Zaxira olinmoqda, biroz kuting", show_alert=True)
+
+            async def go():
+                try:
+                    await backup_run("qo'lda")
+                except BackupError:
+                    pass
+            asyncio.create_task(go())
+            await asyncio.sleep(0.05)
+        await safe_edit(c, backup_text(), backup_kb())
+        return await c.answer("Zaxira olinmoqda — tayyor bo'lgach kanalga tushadi" if data == "bk:run" else None)
+    ses = RESTORE_SESSIONS.get(ADMIN_ID)
+    if data == "bk:ready":
+        if not ses or not ses["sets"]:
+            return await c.answer("Tiklash boshlanmagan yoki fayl kelmadi. /tiklash yozing.", show_alert=True)
+        await c.answer("Tekshirilmoqda…")
+        return await _bk_try_prepare(c.message, ses, ses["sets"][ses.get("last") or list(ses["sets"])[-1]])
+    if data == "bk:cancel":
+        if ses:
+            shutil.rmtree(ses["dir"], ignore_errors=True)
+        RESTORE_SESSIONS.clear()
+        return await c.answer("Bekor qilindi")
+    if data == "bk:restore":
+        if not ses or not ses.get("ready"):
+            return await c.answer("Zaxira tayyor emas. /tiklash dan boshlang.", show_alert=True)
+        await c.answer("Tiklanmoqda…")
+        try:
+            shutil.copyfile(ses["ready"], str(RESTORE_PENDING) + ".tmp")
+            os.replace(str(RESTORE_PENDING) + ".tmp", RESTORE_PENDING)
+        except Exception as e:
+            return await c.message.answer(f"❌ Tiklab bo'lmadi: {esc(str(e))}")
+        shutil.rmtree(ses["dir"], ignore_errors=True)
+        RESTORE_SESSIONS.clear()
+        await c.message.answer("✅ Zaxira qabul qilindi. Bot qayta ishga tushib, bazani tiklaydi — 1–2 daqiqadan keyin tekshiring.")
+        log.warning("Tiklash tayyor — server qayta ishga tushirilmoqda")
+        await asyncio.sleep(1.5)
+        os._exit(1)  # Railway (ON_FAILURE) qayta ishga tushiradi; ishga tushganda baza almashtiriladi
+
+
+dp.include_router(bk)  # zaxira buyruqlari — admin routeridan oldin
 dp.include_router(admin)
 
 
@@ -1130,6 +1758,661 @@ async def h_withdraw(request):
     return web.json_response({"ok": True, "balance": get_user(u["id"])["balance"]})
 
 
+# ================================================================ UMUMIY YUBORISH NAVBATI
+# Reklama va eslatma hech qachon bir vaqtda yuborilmaydi (Telegram chegarasi ~30 xabar/soniya) — biri tugaguncha ikkinchisi kutadi.
+SEND_LOCK = asyncio.Lock()
+SEND_GAP = max(0.04, int(os.getenv("SEND_GAP_MS", "50") or 50) / 1000)   # ~20 xabar/soniya
+SEND_CONC = max(1, int(os.getenv("SEND_CONCURRENCY", "40") or 40))
+TZ = 5 * 3600  # O'zbekiston vaqti
+
+
+def sget(key: str, default: str = "") -> str:
+    r = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else default
+
+
+def sset(key: str, value) -> None:
+    db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+    db.commit()
+
+
+def local_now():
+    t = time.gmtime(time.time() + TZ)
+    return time.strftime("%Y-%m-%d", t), time.strftime("%H:%M", t), t.tm_hour * 60 + t.tm_min
+
+
+async def paced_send(uids, send_one, progress=None):
+    """uids ro'yxatiga parallel, lekin soniyasiga ~20 tadan oshmaydigan tezlikda yuboradi.
+    send_one(uid) -> "sent" | "blocked" | "failed" | "skip". progress(stats) har ~3 soniyada chaqiriladi."""
+    st = {"sent": 0, "blocked": 0, "failed": 0, "skipped": 0}
+    sem = asyncio.Semaphore(SEND_CONC)
+    pending = set()
+    next_at = time.monotonic()
+    last = time.monotonic()
+
+    async def worker(uid):
+        try:
+            r = await send_one(uid)
+        except Exception as e:  # noqa
+            log.warning("yuborish %s: %s", uid, e)
+            r = "failed"
+        finally:
+            sem.release()
+        st[{"sent": "sent", "blocked": "blocked", "skip": "skipped"}.get(r, "failed")] += 1
+
+    for uid in uids:
+        wait = next_at - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        next_at = max(next_at, time.monotonic()) + SEND_GAP
+        await sem.acquire()
+        t = asyncio.create_task(worker(uid))
+        pending.add(t)
+        t.add_done_callback(pending.discard)
+        if progress and time.monotonic() - last > 3:
+            progress(st)
+            last = time.monotonic()
+    if pending:
+        await asyncio.gather(*list(pending), return_exceptions=True)
+    return st
+
+
+async def tg_call(fn, *a, **k) -> str:
+    """Bitta Telegram so'rovi: RetryAfter'da kutadi, bloklaganni aniqlaydi."""
+    for attempt in range(4):
+        try:
+            await fn(*a, **k)
+            return "sent"
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:
+            return "blocked"
+        except TelegramBadRequest as e:
+            s = str(e).lower()
+            if "chat not found" in s or "user is deactivated" in s or "bot was blocked" in s:
+                return "blocked"
+            raise
+    return "failed"
+
+
+# ================================================================ YECHIB OLISH BILDIRISHNOMASI (eslatma)
+# Admin belgilagan vaqtlarda (O'zbekiston vaqti) har bir obunachiga:
+#   «💰 Balansingizda N so'm bor! Iltimos, pulingizni yechib oling» — «💳 Yechib olish» tugmasi bilan (ilovaning Hisobim oynasi).
+# Balansi 0 bo'lganga admin yozgan bonus avtomatik beriladi (har kimga bir marta) va xabarda yangi balansi aytiladi.
+# Bonus olib bo'lgan va balansi yana 0 bo'lganlarga xabar bormaydi.
+# Tugma rangi navbat bilan: kunning 1-eslatmasi ko'k, 2-si qizil, 3-si yashil, keyin yana ko'k…
+RM_PRESETS = {"3": ["10:00", "15:00", "20:00"], "5": ["09:00", "12:00", "15:00", "18:00", "21:00"]}
+RM_STYLES = ["primary", "danger", "success"]
+RM_LATE_MIN = 60
+RM_STATE = {"running": False}
+_style_ok = True
+
+
+def rm_times() -> list:
+    out = set()
+    for x in sget("rm_times", "10:00,15:00,20:00").split(","):
+        x = x.strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", x):
+            out.add(x)
+    return sorted(out)
+
+
+def rm_bonus() -> int:
+    try:
+        return max(0, int(sget("rm_bonus", "0") or 0))
+    except ValueError:
+        return 0
+
+
+def rm_style(slot: str) -> str:
+    ts = rm_times()
+    return RM_STYLES[(ts.index(slot) if slot in ts else 0) % len(RM_STYLES)]
+
+
+def rm_text(balance: int) -> str:
+    return (f"💰 <b>Balansingizda {fmt(balance)} so'm bor!</b>\n\n"
+            "Iltimos, pulingizni yechib oling. Buning uchun pastdagi tugmani bosing 👇")
+
+
+def rm_kb(style=None) -> InlineKeyboardMarkup:
+    app = WebAppInfo(url=f"{WEBAPP_URL}/#wallet")
+    if style and _style_ok:
+        try:
+            return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💳 Yechib olish", web_app=app, style=style)]])
+        except Exception:  # aiogram eski versiyasi bo'lsa
+            pass
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💳 Yechib olish", web_app=app)]])
+
+
+async def rm_send(uid: int, text: str, style) -> str:
+    global _style_ok
+    for _ in range(2):
+        try:
+            return await tg_call(bot.send_message, uid, text, reply_markup=rm_kb(style))
+        except TelegramBadRequest as e:
+            if style and _style_ok and "style" in str(e).lower():  # rangli tugma qabul qilinmadi — oddiy tugma bilan qayta
+                _style_ok = False
+                continue
+            log.info("eslatma %s: %s", uid, e)
+            return "failed"
+        except Exception as e:  # noqa
+            log.info("eslatma %s: %s", uid, e)
+            return "failed"
+    return "failed"
+
+
+RM_COLS = ["total", "sent", "blocked", "failed", "skipped", "bonus_users", "bonus_sum", "late", "started", "done"]
+
+
+def rm_save_stat(day: str, slot: str, st: dict):
+    db.execute("INSERT INTO remind_slots(day,slot," + ",".join(RM_COLS) + ") VALUES(?,?," + ",".join("?" * len(RM_COLS)) + ") "
+               "ON CONFLICT(day,slot) DO UPDATE SET " + ",".join(f"{c}=excluded.{c}" for c in RM_COLS),
+               (day, slot, *[int(st.get(c) or 0) for c in RM_COLS]))
+    db.commit()
+
+
+async def rm_run(slot: str):
+    if RM_STATE["running"] or not WEBAPP_URL:
+        return None
+    RM_STATE["running"] = True
+    try:
+        async with SEND_LOCK:  # reklama ketayotgan bo'lsa — tugashini kutadi
+            day = local_now()[0]
+            bonus = rm_bonus()
+            style = rm_style(slot)
+            uids = [r[0] for r in db.execute("SELECT id FROM users WHERE blocked=0 ORDER BY id")]
+            st = {"total": len(uids), "bonus_users": 0, "bonus_sum": 0, "late": 0, "started": int(time.time()), "done": 0}
+            rm_save_stat(day, slot, st)
+
+            async def one_(uid):
+                u = db.execute("SELECT balance, blocked, remind_bonus_given FROM users WHERE id=?", (uid,)).fetchone()
+                if not u or u["blocked"]:
+                    return "skip"
+                bal, give = int(u["balance"] or 0), 0
+                if bal <= 0:
+                    if bonus <= 0 or u["remind_bonus_given"]:
+                        return "skip"
+                    give = bonus
+                r = await rm_send(uid, rm_text(bal + give), style)
+                if r == "sent" and give:  # bonus faqat xabar yetib borganda va faqat bir marta
+                    cur = db.execute("UPDATE users SET balance=balance+?, remind_bonus_given=? WHERE id=? AND balance<=0 "
+                                     "AND remind_bonus_given IS NULL", (give, int(time.time()), uid))
+                    db.commit()
+                    if cur.rowcount:
+                        st["bonus_users"] += 1
+                        st["bonus_sum"] += give
+                elif r == "blocked":
+                    db.execute("UPDATE users SET blocked=1 WHERE id=?", (uid,))
+                    db.commit()
+                return r
+
+            res = await paced_send(uids, one_, lambda p: rm_save_stat(day, slot, {**st, **p}))
+            st.update(res, done=int(time.time()))
+            rm_save_stat(day, slot, st)
+            log.info("[eslatma] %s: %s yuborildi, %s bloklagan, bonus %s ta", slot, st["sent"], st["blocked"], st["bonus_users"])
+            return st
+    finally:
+        RM_STATE["running"] = False
+
+
+async def rm_tick():
+    if sget("rm_on", "0") != "1" or RM_STATE["running"]:
+        return
+    day, hm, now_min = local_now()
+    past = [t for t in rm_times() if t <= hm]
+    if not past:
+        return
+    slot = past[-1]
+    mark = f"{day} {slot}"
+    if sget("rm_last", "") >= mark:
+        return
+    sset("rm_last", mark)  # avval belgilanadi — server qayta ishga tushsa takrorlanmaydi
+    if now_min - (int(slot[:2]) * 60 + int(slot[3:])) > RM_LATE_MIN and not BC_STATE.get("done_recent"):
+        rm_save_stat(day, slot, {"late": 1})
+        return
+    await rm_run(slot)
+
+
+async def rm_loop():
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await rm_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("[eslatma] xato")
+        await asyncio.sleep(30)
+
+
+def rm_view() -> dict:
+    day, hm, _ = local_now()
+    planned = rm_times() if sget("rm_on", "0") == "1" else []
+    rows = {r["slot"]: dict(r) for r in db.execute("SELECT * FROM remind_slots WHERE day=?", (day,))}
+    slots = []
+    order = sorted(set(planned) | set(rows))
+    for i, t in enumerate(order):
+        r = rows.get(t)
+        if r and r["late"]:
+            state = "late"
+        elif r and r["done"]:
+            state = "done"
+        elif r:
+            state = "sending"
+        elif t <= hm:
+            state = "missed"
+        else:
+            state = "wait"
+        wd = 0
+        if r and r["started"]:  # shu eslatmadan keyin (keyingisigacha) pul yechishga so'rov yuborganlar
+            nxt = min([rows[x]["started"] for x in order[i + 1:] if x in rows and rows[x]["started"]] or [int(time.time()) + 1])
+            wd = one("SELECT COUNT(DISTINCT user_id) FROM withdrawals WHERE created>=? AND created<?", r["started"], nxt)
+        slots.append({"time": t, "state": state, "planned": t in planned, "withdrew": wd, "style": rm_style(t), **(r or {})})
+    return {"on": sget("rm_on", "0") == "1", "times": rm_times(), "bonus": rm_bonus(), "presets": RM_PRESETS,
+            "running": RM_STATE["running"], "slots": slots, "per_sec": round(1 / SEND_GAP),
+            "audience": one("SELECT COUNT(*) FROM users WHERE blocked=0"),
+            "zero_left": one("SELECT COUNT(*) FROM users WHERE blocked=0 AND balance<=0 AND remind_bonus_given IS NULL"),
+            "bonus_total": one("SELECT COUNT(*) FROM users WHERE remind_bonus_given IS NOT NULL")}
+
+
+def rm_save(b: dict):
+    raw = b.get("times") or []
+    if isinstance(raw, str):
+        raw = re.split(r"[,\s;]+", raw)
+    ts = set()
+    for x in raw:
+        x = str(x or "").strip()
+        if not x:
+            continue
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", x)
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            raise ValueError(f"Vaqt noto'g'ri: {x}")
+        ts.add(f"{int(m.group(1)):02d}:{m.group(2)}")
+    ts = sorted(ts)
+    if len(ts) > 8:
+        raise ValueError("Kuniga ko'pi bilan 8 ta vaqt")
+    try:
+        bonus = int(b.get("bonus") or 0)
+    except (TypeError, ValueError):
+        bonus = -1
+    if not 0 <= bonus <= 100_000_000:
+        raise ValueError("Bonus: 0 dan 100 000 000 gacha son")
+    on = bool(b.get("on"))
+    if on and not ts:
+        raise ValueError("Kamida bitta vaqt kiriting yoki eslatmani o'chiring")
+    if on and sget("rm_on", "0") != "1":  # yoqilgan zahoti o'tib ketgan vaqt uchun darhol yubormaslik
+        day, hm, _ = local_now()
+        past = [x for x in ts if x <= hm]
+        if past:
+            sset("rm_last", f"{day} {past[-1]}")
+    sset("rm_on", "1" if on else "0")
+    sset("rm_times", ",".join(ts))
+    sset("rm_bonus", bonus)
+
+
+# ================================================================ REKLAMA (tez, parallel)
+BC_STATE = {"running": False}
+
+
+async def run_broadcast(src_chat: int, src_msg: int, with_button: bool):
+    """Reklama: admin xabari nusxalanadi. ~20 xabar/soniya (250 000 ga ~3.5 soat). Eslatma bilan bir vaqtda ketmaydi."""
+    if BC_STATE.get("running"):
+        try:
+            await bot.send_message(src_chat, "⏳ Oldingi reklama hali yuborilmoqda. Tugagach qayta yuboring.")
+        except Exception:
+            pass
+        return
+    BC_STATE.clear()
+    BC_STATE.update(running=True, waiting=SEND_LOCK.locked(), total=0, sent=0, blocked=0, failed=0, started=int(time.time()), done=0)
+    try:
+        async with SEND_LOCK:
+            BC_STATE["waiting"] = False
+            ids = [r[0] for r in db.execute("SELECT id FROM users WHERE blocked=0")]
+            BC_STATE["total"] = len(ids)
+            kb = play_kb() if with_button else None
+
+            async def one_(uid):
+                r = await tg_call(bot.copy_message, uid, src_chat, src_msg, reply_markup=kb)
+                if r == "blocked":
+                    db.execute("UPDATE users SET blocked=1 WHERE id=?", (uid,))
+                    db.commit()
+                return r
+
+            res = await paced_send(ids, one_, lambda p: BC_STATE.update(p))
+            BC_STATE.update(res, done=int(time.time()))
+        await bot.send_message(src_chat, f"📢 Reklama yuborildi.\n✅ Yetkazildi: <b>{fmt(BC_STATE['sent'])}</b>\n"
+                                         f"❌ Xato/bloklagan: <b>{fmt(BC_STATE['blocked'] + BC_STATE['failed'])}</b>")
+    except Exception as e:  # noqa
+        log.exception("reklama xatosi")
+        BC_STATE["error"] = str(e)
+    finally:
+        BC_STATE["running"] = False
+        BC_STATE["done_recent"] = True  # kutib qolgan eslatma «kechikdi» deb tashlanmasin
+
+        async def _clear():
+            await asyncio.sleep(RM_LATE_MIN * 60)
+            BC_STATE.pop("done_recent", None)
+        asyncio.create_task(_clear())
+
+
+# ================================================================ WEB ADMIN PANEL (/admin)
+# Bot ichida ochiladi: /admin → «🖥 Web admin panel». Telegram initData orqali faqat ADMIN_ID kira oladi.
+def _adm_user(data: dict):
+    u = validate_init_data(str(data.get("initData", "")))
+    if u is None and DEV_MODE:
+        u = {"id": ADMIN_ID}
+    return u if u and int(u.get("id", 0)) == ADMIN_ID and ADMIN_ID else None
+
+
+def _day_of(ts: int) -> str:
+    return time.strftime("%d.%m", time.gmtime(ts + TZ))
+
+
+def adm_stats() -> dict:
+    now = int(time.time())
+    day0 = (now + TZ) // 86400 * 86400 - TZ  # bugun 00:00 (Toshkent)
+    t = {
+        "users": one("SELECT COUNT(*) FROM users"),
+        "today": one("SELECT COUNT(*) FROM users WHERE created>=?", day0),
+        "active_day": one("SELECT COUNT(*) FROM users WHERE last_seen>?", now - 86400),
+        "active_week": one("SELECT COUNT(*) FROM users WHERE last_seen>?", now - 7 * 86400),
+        "blocked": one("SELECT COUNT(*) FROM users WHERE blocked=1"),
+        "solved": one("SELECT COALESCE(SUM(solved),0) FROM users"),
+        "refs": one("SELECT COALESCE(SUM(friends),0) FROM users"),
+        "balance": one("SELECT COALESCE(SUM(balance),0) FROM users"),
+        "pending_n": one("SELECT COUNT(*) FROM withdrawals WHERE status='pending'"),
+        "pending_sum": one("SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE status='pending'"),
+        "paid_n": one("SELECT COUNT(*) FROM withdrawals WHERE status='paid'"),
+        "paid_sum": one("SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE status='paid'"),
+    }
+    first = day0 - 13 * 86400
+    nu = {r[0]: r[1] for r in db.execute("SELECT (created+?)/86400, COUNT(*) FROM users WHERE created>=? GROUP BY 1", (TZ, first))}
+    days = [(first + i * 86400 + TZ) // 86400 for i in range(14)]
+    chart = [{"d": _day_of(d * 86400 - TZ + 3600), "n": nu.get(d, 0)} for d in days]
+    buckets = []
+    for label, lo, hi in (("0", None, 0), ("1 – 99 999", 1, 99_999), ("100 ming – 299 999", 100_000, 299_999),
+                          ("300 ming – 999 999", 300_000, 999_999), ("1 mln va ko'p", 1_000_000, None)):
+        cond, args = [], []
+        if lo is not None:
+            cond.append("balance>=?"); args.append(lo)
+        if hi is not None:
+            cond.append("balance<=?"); args.append(hi)
+        buckets.append({"label": label, "n": one("SELECT COUNT(*) FROM users WHERE " + " AND ".join(cond), *args)})
+    top = [dict(r) for r in db.execute("SELECT id, name, username, friends FROM users WHERE friends>0 ORDER BY friends DESC LIMIT 10")]
+    return {"t": t, "chart": chart, "buckets": buckets, "top": top, "remind": rm_view()}
+
+
+def _wd_row(r) -> dict:
+    u = get_user(r["user_id"])
+    st = friend_stats(r["user_id"])
+    return {"id": r["id"], "user_id": r["user_id"], "name": (u["name"] if u else "") or "", "username": (u["username"] if u else "") or "",
+            "card": r["card"], "amount": r["amount"], "status": r["status"], "created": r["created"],
+            "friends": st["friends_total"], "active": st["friends_active"], "balance": u["balance"] if u else 0}
+
+
+async def _wd_decide(wid: int, ok_: bool) -> dict:
+    r = db.execute("SELECT * FROM withdrawals WHERE id=?", (wid,)).fetchone()
+    if not r:
+        raise ValueError("So'rov topilmadi")
+    new_status = "paid" if ok_ else "rejected"
+    cur = db.execute("UPDATE withdrawals SET status=? WHERE id=? AND status='pending'", (new_status, wid))
+    if cur.rowcount == 0:
+        db.commit()
+        raise ValueError("Bu so'rov allaqachon hal qilingan")
+    if new_status == "rejected":  # pul ham, do'stlar ham qaytariladi
+        db.execute("UPDATE users SET balance=balance+?, friends_used=MAX(0, friends_used-?) WHERE id=?",
+                   (r["amount"], r["used"], r["user_id"]))
+    db.commit()
+    try:
+        if new_status == "paid":
+            await bot.send_message(r["user_id"], f"✅ So'rovingiz bajarildi: <b>{fmt(r['amount'])} so'm</b> kartangizga o'tkazildi.")
+        else:
+            await bot.send_message(r["user_id"], f"❌ <b>{fmt(r['amount'])} so'm</b> chiqarish so'rovi rad etildi. Mablag' balansingizga qaytarildi.")
+    except Exception:
+        pass
+    return _wd_row(db.execute("SELECT * FROM withdrawals WHERE id=?", (wid,)).fetchone())
+
+
+async def _resolve_chat(target: str):
+    target = (target or "").strip()
+    if not target:
+        raise ValueError("Kanal @username yoki ID (-100…) kiriting")
+    if target.lstrip("-").isdigit():
+        target = int(target)
+    try:
+        chat = await bot.get_chat(target)
+        me = await bot.get_chat_member(chat.id, bot.id)
+    except Exception:
+        raise ValueError("Kanal topilmadi yoki bot kanalda yo'q. Botni kanalga admin qiling")
+    if me.status != "administrator":
+        raise ValueError("Bot bu kanalda admin emas. Admin qilib, qayta urinib ko'ring")
+    return chat
+
+
+def _subs() -> list:
+    out = []
+    for ch in db.execute("SELECT * FROM channels ORDER BY id").fetchall():
+        d = dict(ch)
+        d["passed"] = one("SELECT COUNT(*) FROM user_subs WHERE channel_id=?", ch["id"])
+        d["requests"] = one("SELECT COUNT(*) FROM join_requests WHERE chat_id=?", ch["chat_id"]) if ch["kind"] == "request" else None
+        out.append(d)
+    return out
+
+
+async def _wdch() -> dict:
+    cid = get_setting("wd_chat")
+    title = ""
+    if cid:
+        try:
+            title = (await bot.get_chat(cid)).title or ""
+        except Exception:
+            title = str(cid)
+    return {"chat_id": cid, "title": title, "need_friends": get_setting("need_friends")}
+
+
+def _bk_view() -> dict:
+    last, chat, on = _bk_last(), _bget("chat"), _bget("on", "1") == "1"
+    nxt = 0
+    if chat and on:
+        nxt = int(last["at"]) + _bk_hours() * 3600 if last and last.get("at") else int(time.time())
+    return {"chat_id": chat, "title": _bget("title"), "on": on, "hours": _bk_hours(), "hours_list": BACKUP_HOURS,
+            "last": last, "next": nxt, "running": BACKUP_RUNNING}
+
+
+async def h_admin_page(request):
+    return web.FileResponse(WEBAPP_DIR / "admin.html", headers={"Cache-Control": "no-cache"})
+
+
+async def h_admin_api(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not _adm_user(data):
+        return jerr("Ruxsat yo'q. Panelni botdagi /admin → «Web admin panel» tugmasi orqali oching.", 403)
+    a = str(data.get("action", ""))
+    try:
+        if a == "stats":
+            return web.json_response({"ok": True, **adm_stats()})
+        if a == "wd_list":
+            status = data.get("status", "pending")
+            q, args = "SELECT * FROM withdrawals", []
+            if status in ("pending", "paid", "rejected"):
+                q += " WHERE status=?"; args.append(status)
+            q += " ORDER BY id " + ("ASC" if status == "pending" else "DESC") + " LIMIT 50"
+            return web.json_response({"ok": True, "items": [_wd_row(r) for r in db.execute(q, args)],
+                                      "pending": one("SELECT COUNT(*) FROM withdrawals WHERE status='pending'")})
+        if a == "wd_decide":
+            return web.json_response({"ok": True, "item": await _wd_decide(int(data.get("id", 0)), bool(data.get("ok")))})
+        if a == "users":
+            s = str(data.get("q", "")).strip().lstrip("@")
+            cols = "id, name, username, balance, friends, solved, level, created, last_seen, blocked"
+            if s:
+                rows = db.execute(f"SELECT {cols} FROM users WHERE CAST(id AS TEXT)=? OR username LIKE ? OR name LIKE ? ORDER BY last_seen DESC LIMIT 50",
+                                  (s, f"%{s}%", f"%{s}%"))
+            else:
+                rows = db.execute(f"SELECT {cols} FROM users ORDER BY created DESC LIMIT 50")
+            return web.json_response({"ok": True, "items": [dict(r) for r in rows], "total": one("SELECT COUNT(*) FROM users")})
+        if a == "user_balance":
+            uid, bal = int(data.get("id", 0)), int(data.get("balance", -1))
+            if bal < 0 or bal > 1_000_000_000 or not get_user(uid):
+                raise ValueError("Qiymat noto'g'ri")
+            db.execute("UPDATE users SET balance=? WHERE id=?", (bal, uid))
+            db.commit()
+            return web.json_response({"ok": True})
+        if a == "settings":
+            return web.json_response({"ok": True, "s": {k: get_setting(k) for k in ("reward", "ref_reward", "min_withdraw", "need_friends")}})
+        if a == "settings_save":
+            for k, (lo, hi) in {"reward": (0, 10**7), "ref_reward": (0, 10**8), "min_withdraw": (1, 10**9), "need_friends": (0, 1000)}.items():
+                if k in data:
+                    v = int(data[k])
+                    if not lo <= v <= hi:
+                        raise ValueError(f"{k}: {lo} dan {hi} gacha")
+                    set_setting(k, v)
+            return web.json_response({"ok": True})
+        if a == "subs":
+            return web.json_response({"ok": True, "items": _subs()})
+        if a == "sub_add_plain":
+            link, title = norm_link(data.get("link")), str(data.get("title", "")).strip()
+            if not link:
+                raise ValueError("Havola noto'g'ri. https://t.me/... ko'rinishida yozing")
+            if not 1 <= len(title) <= 40:
+                raise ValueError("Nom 1-40 belgidan iborat bo'lsin")
+            add_channel("plain", title, link)
+            return web.json_response({"ok": True, "items": _subs()})
+        if a == "sub_add_request":
+            chat = await _resolve_chat(str(data.get("chat", "")))
+            raw = str(data.get("link", "")).strip()
+            if not raw or raw.lower() in ("avto", "auto"):
+                try:
+                    link = (await bot.create_chat_invite_link(chat.id, name="MiniApp", creates_join_request=True)).invite_link
+                except Exception:
+                    raise ValueError("Havola yaratib bo'lmadi. Botda «Foydalanuvchilarni taklif qilish» huquqi bormi?")
+            else:
+                link = norm_link(raw)
+                if not link:
+                    raise ValueError("Havola noto'g'ri (https://t.me/+…) yoki bo'sh qoldiring — bot o'zi yaratadi")
+            title = (str(data.get("title", "")).strip() or chat.title or str(chat.id))[:40]
+            add_channel("request", title, link, chat.id)
+            return web.json_response({"ok": True, "items": _subs()})
+        if a == "sub_del":
+            cid = int(data.get("id", 0))
+            db.execute("DELETE FROM channels WHERE id=?", (cid,))
+            db.execute("DELETE FROM user_subs WHERE channel_id=?", (cid,))
+            db.commit()
+            return web.json_response({"ok": True, "items": _subs()})
+        if a == "sub_auto":
+            db.execute("UPDATE channels SET auto_approve=1-auto_approve WHERE id=?", (int(data.get("id", 0)),))
+            db.commit()
+            return web.json_response({"ok": True, "items": _subs()})
+        if a == "wdch":
+            return web.json_response({"ok": True, **await _wdch()})
+        if a == "wdch_set":
+            chat = await _resolve_chat(str(data.get("chat", "")))
+            try:
+                await bot.send_message(chat.id, "✅ Yechib olish arizalari shu kanalga tushadi.")
+            except Exception:
+                raise ValueError("Kanalga xabar yuborib bo'lmadi. Botda xabar yuborish huquqi bormi?")
+            set_setting("wd_chat", chat.id)
+            return web.json_response({"ok": True, **await _wdch()})
+        if a == "wdch_off":
+            set_setting("wd_chat", 0)
+            return web.json_response({"ok": True, **await _wdch()})
+        if a == "remind":
+            return web.json_response({"ok": True, **rm_view()})
+        if a == "remind_save":
+            rm_save(data)
+            return web.json_response({"ok": True, **rm_view()})
+        if a == "remind_test":
+            if not WEBAPP_URL:
+                raise ValueError("WEBAPP_URL sozlanmagan")
+            u = get_user(ADMIN_ID)
+            bal = int(u["balance"]) if u else 0
+            shown = bal if bal > 0 else bal + rm_bonus()
+            note = "\n\n<i>🧪 Sinov xabari" + ("" if bal > 0 else f" — balansingiz 0, obunachiga bonus ({fmt(rm_bonus())} so'm) qo'shilgan balans ko'rsatiladi") + ".</i>"
+            if await rm_send(ADMIN_ID, rm_text(shown) + note, RM_STYLES[0]) != "sent":
+                raise ValueError("Sinov xabari yuborilmadi. Botga /start bosganingizni tekshiring")
+            return web.json_response({"ok": True})
+        if a == "bc_state":
+            return web.json_response({"ok": True, "bc": {k: v for k, v in BC_STATE.items() if k != "done_recent"},
+                                      "audience": one("SELECT COUNT(*) FROM users WHERE blocked=0"), "per_sec": round(1 / SEND_GAP)})
+        if a == "backup":
+            return web.json_response({"ok": True, **_bk_view()})
+        if a == "backup_save":
+            if "hours" in data:
+                if int(data["hours"]) not in BACKUP_HOURS:
+                    raise ValueError("Oraliq noto'g'ri")
+                _bset("hours", int(data["hours"]))
+            if "on" in data:
+                _bset("on", "1" if data["on"] else "0")
+            return web.json_response({"ok": True, **_bk_view()})
+        if a == "backup_link":
+            chat = str(data.get("chat", "")).strip()
+            if not re.fullmatch(r"-?\d+", chat):
+                raise ValueError("Kanal ID sini kiriting (masalan: -1001234567890)")
+            await backup_link(chat)
+            return web.json_response({"ok": True, **_bk_view()})
+        if a == "backup_unlink":
+            _bset("chat", "")
+            _bset("title", "")
+            return web.json_response({"ok": True, **_bk_view()})
+        if a == "backup_run":
+            if not _bget("chat"):
+                raise ValueError("Zaxira kanali ulanmagan")
+            if BACKUP_RUNNING:
+                raise ValueError("Zaxira olinmoqda, biroz kuting")
+
+            async def go():
+                try:
+                    await backup_run("qo'lda")
+                except BackupError:
+                    pass
+            asyncio.create_task(go())
+            await asyncio.sleep(0.05)
+            return web.json_response({"ok": True, **_bk_view()})
+        return jerr("Noma'lum amal")
+    except (ValueError, BackupError) as e:
+        return jerr(str(e))
+
+
+async def h_admin_bc(request):
+    """Reklama yuborish (matn + ixtiyoriy rasm/video/fayl). Avval adminga yuboriladi — keyin hammaga nusxalanadi."""
+    form = await request.post()
+    if not _adm_user({"initData": form.get("initData", "")}):
+        return jerr("Ruxsat yo'q", 403)
+    if BC_STATE.get("running"):
+        return jerr("Oldingi reklama hali yuborilmoqda")
+    text = str(form.get("text", "")).strip()
+    with_button = str(form.get("button", "1")) == "1"
+    f = form.get("file")
+    if len(text) > (1024 if f is not None and hasattr(f, "file") else 4096):
+        return jerr("Matn juda uzun (media bilan 1024, matn 4096 belgigacha)")
+    try:
+        if f is not None and hasattr(f, "file"):
+            data = f.file.read()
+            name = f.filename or "fayl"
+            ct = (f.content_type or "").lower()
+            inp = BufferedInputFile(data, filename=name)
+            if ct.startswith("image/") and not name.lower().endswith(".gif"):
+                msg = await bot.send_photo(ADMIN_ID, inp, caption=text or None)
+            elif ct.startswith("video/"):
+                msg = await bot.send_video(ADMIN_ID, inp, caption=text or None, supports_streaming=True)
+            elif name.lower().endswith(".gif"):
+                msg = await bot.send_animation(ADMIN_ID, inp, caption=text or None)
+            else:
+                msg = await bot.send_document(ADMIN_ID, inp, caption=text or None)
+        elif text:
+            msg = await bot.send_message(ADMIN_ID, text)
+        else:
+            return jerr("Matn yoki fayl kiriting")
+    except TelegramBadRequest as e:
+        return jerr(f"Telegram xabarni qabul qilmadi: {e}")
+    await bot.send_message(ADMIN_ID, "👆 Shu reklama hammaga yuborilmoqda (web admin paneldan).", reply_to_message_id=msg.message_id)
+    asyncio.create_task(run_broadcast(ADMIN_ID, msg.message_id, with_button))
+    await asyncio.sleep(0.05)
+    return web.json_response({"ok": True})
+
+
 # ----------------------------------------------------------------- Ishga tushirish
 async def main():
     global BOT_USERNAME
@@ -1146,13 +2429,18 @@ async def main():
         if ADMIN_ID:
             await bot.set_my_commands(
                 [BotCommand(command="start", description="Boshlash"),
-                 BotCommand(command="admin", description="Admin panel")],
+                 BotCommand(command="admin", description="Admin panel"),
+                 BotCommand(command="zaxira", description="Zaxira olish"),
+                 BotCommand(command="tiklash", description="Zaxiradan tiklash")],
                 scope=BotCommandScopeChat(chat_id=ADMIN_ID))
     except Exception as e:
         log.warning("buyruqlar o'rnatilmadi: %s", e)
 
-    app = web.Application()
+    app = web.Application(client_max_size=55 * 1024 * 1024)
     app.router.add_get("/", h_index)
+    app.router.add_get("/admin", h_admin_page)        # web admin panel
+    app.router.add_post("/admin/api", h_admin_api)
+    app.router.add_post("/admin/bc", h_admin_bc)
     app.router.add_get("/config", h_config)
     for path, h in (("/me", h_me), ("/level", h_level), ("/solve", h_solve),
                     ("/referral", h_referral), ("/withdraw", h_withdraw),
@@ -1164,9 +2452,13 @@ async def main():
     log.info("Server: http://%s:%s | bot: @%s | baza: %s", HOST, PORT, BOT_USERNAME, DB_PATH)
 
     await bot.delete_webhook(drop_pending_updates=True)
+    backup_task = asyncio.create_task(backup_loop())  # har N soatda zaxira kanalga
+    remind_task = asyncio.create_task(rm_loop())      # yechib olish bildirishnomasi
     try:
         await dp.start_polling(bot)
     finally:
+        backup_task.cancel()
+        remind_task.cancel()
         await runner.cleanup()
         await bot.session.close()
 
