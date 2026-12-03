@@ -580,6 +580,9 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
   renderAccount();
 });
 
+// Eslatmadagi «💳 Yechib olish» tugmasi (…/#wallet) — darhol «Hisobim» oynasi ochiladi
+if (location.hash === '#wallet') { const wb = document.querySelector('#nav button[data-v="account"]'); if (wb) setTimeout(() => wb.click(), 0); }
+
 let levelP = Promise.resolve(null);
 function start(after) {
   lives = 3; generate(); resize(); updateUI();
