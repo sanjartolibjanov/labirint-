@@ -2437,6 +2437,29 @@ async def h_admin_bc(request):
 
 
 # ----------------------------------------------------------------- Ishga tushirish
+async def _fix_menu_button(bot, url, chat_ids=()):
+    """Pastki menyu tugmasi eski manzilda (masalan Railway) qolib ketgan bo'lsa — matni saqlanib,
+    manzili shu serverniki bilan almashtiriladi. Tugma bo'lmasa yoki manzil to'g'ri bo'lsa — hech narsa qilinmaydi."""
+    from urllib.parse import urlsplit, urlunsplit
+    from aiogram.types import MenuButtonWebApp, WebAppInfo
+    new = urlsplit((url or "").strip())
+    if new.scheme != "https" or not new.netloc:
+        return
+    for chat_id in [None, *[c for c in chat_ids if c]]:
+        try:
+            cur = await bot.get_chat_menu_button(chat_id=chat_id)
+            web = getattr(cur, "web_app", None)
+            if getattr(cur, "type", "") != "web_app" or not web or urlsplit(web.url).netloc == new.netloc:
+                continue
+            old = urlsplit(web.url)
+            p = old.path if new.path in ("", "/") else new.path
+            fixed = urlunsplit((new.scheme, new.netloc, p or "/", old.query, old.fragment))
+            await bot.set_chat_menu_button(chat_id=chat_id, menu_button=MenuButtonWebApp(text=cur.text, web_app=WebAppInfo(url=fixed)))
+            print(f"[menu] menyu tugmasi yangilandi: {web.url} -> {fixed}", flush=True)
+        except Exception as e:
+            print(f"[menu] menyu tugmasini yangilab bo'lmadi: {e}", flush=True)
+
+
 async def main():
     global BOT_USERNAME
     init_db()
@@ -2475,6 +2498,7 @@ async def main():
     backup_task = asyncio.create_task(backup_loop())  # har N soatda zaxira kanalga
     remind_task = asyncio.create_task(rm_loop())      # yechib olish bildirishnomasi
     try:
+        await _fix_menu_button(bot, WEBAPP_URL, [ADMIN_ID])
         await dp.start_polling(bot)
     finally:
         backup_task.cancel()
