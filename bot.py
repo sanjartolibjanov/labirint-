@@ -32,8 +32,27 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery,
 from dotenv import load_dotenv
 
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+def _clean_token(raw):
+    """Render/Railway'ga nusxalaganda qo'shilib qoladigan qo'shtirnoq, «bot»/«BOT_TOKEN=» prefiksi, probel va
+    ko'rinmas belgilarni olib tashlaydi. Topilmasa — tozalangan matnning o'zi."""
+    import re as _re
+    t = _re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff\u00a0]", "", str(raw or ""))
+    m = _re.search(r"\d{5,}:[A-Za-z0-9_-]{30,}", t)
+    return m.group(0) if m else t.strip("'\"`")
+
+
+def _first_id(raw):
+    import re as _re
+    m = _re.search(r"-?\d{3,}", str(raw or ""))
+    return int(m.group(0)) if m else 0
+
+
+_RAW_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN = _clean_token(_RAW_TOKEN)
+ADMIN_ID = _first_id(os.getenv("ADMIN_ID") or os.getenv("ADMIN_IDS"))
+print(f"[bot] BOT_TOKEN: bot ID={BOT_TOKEN.split(':')[0] if ':' in BOT_TOKEN else '?'}, uzunlik={len(BOT_TOKEN)} "
+      f"(asl={len(_RAW_TOKEN)}){', ortiqcha belgilar olib tashlandi' if BOT_TOKEN != _RAW_TOKEN else ''} | ADMIN_ID={ADMIN_ID or 'YO‘Q'}",
+      flush=True)
 # Railway'da WEBAPP_URL yozilmasa, Railway bergan domen avtomatik olinadi
 WEBAPP_URL = (os.getenv("WEBAPP_URL")
               or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else "")
@@ -161,7 +180,10 @@ print(f"[DB] Baza: {DB_PATH} | Volume: {_VOL or 'ULANMAGAN — baza har deployda
       f"foydalanuvchilar: {_db_users(DB_PATH) if DB_PATH.exists() else 'yangi baza'}", flush=True)
 
 if not BOT_TOKEN:
-    raise SystemExit(".env faylida BOT_TOKEN yo'q")
+    raise SystemExit("BOT_TOKEN yo'q: Render → servis → Environment bo'limida BOT_TOKEN qo'shing")
+if ":" not in BOT_TOKEN or not BOT_TOKEN.split(":")[0].isdigit():
+    raise SystemExit("BOT_TOKEN noto'g'ri ko'rinishda. @BotFather → /mybots → bot → API Token dagi tokenni to'liq nusxalang "
+                     "(masalan 123456789:AA...)")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("strelka")
@@ -2418,8 +2440,20 @@ async def h_admin_bc(request):
 async def main():
     global BOT_USERNAME
     init_db()
-    me = await bot.get_me()
+    # Avval veb-server ochiladi (Render port ochilishini kutadi), keyin Telegram'ga ulaniladi.
+    # Telegram bir lahza javob bermasa yoki token xato bo'lsa — dastur yiqilmaydi, qayta urinadi.
+    runner = await start_web()
+    for attempt in range(1, 10**9):
+        try:
+            me = await bot.get_me()
+            break
+        except Exception as e:
+            hint = (" — Telegram bu tokenni tanimadi: @BotFather'dan hozirgi tokenni qayta nusxalab, Render → Environment → "
+                    "BOT_TOKEN ga qo'ying" if "Unauthorized" in str(e) else "")
+            log.error("Telegram'ga ulanib bo'lmadi (%s-urinish): %s%s", attempt, e, hint)
+            await asyncio.sleep(min(60, 5 * attempt))
     BOT_USERNAME = me.username
+    log.info("bot: @%s ishga tushdi", BOT_USERNAME)
     if not WEBAPP_URL.startswith("https://"):
         log.warning("WEBAPP_URL https:// bilan boshlanishi kerak (hozir: %r)", WEBAPP_URL)
     if not ADMIN_ID:
@@ -2437,6 +2471,19 @@ async def main():
     except Exception as e:
         log.warning("buyruqlar o'rnatilmadi: %s", e)
 
+    await bot.delete_webhook(drop_pending_updates=True)
+    backup_task = asyncio.create_task(backup_loop())  # har N soatda zaxira kanalga
+    remind_task = asyncio.create_task(rm_loop())      # yechib olish bildirishnomasi
+    try:
+        await dp.start_polling(bot)
+    finally:
+        backup_task.cancel()
+        remind_task.cancel()
+        await runner.cleanup()
+        await bot.session.close()
+
+
+async def start_web():
     app = web.Application(client_max_size=55 * 1024 * 1024)
     app.router.add_get("/", h_index)
     app.router.add_get("/admin", h_admin_page)        # web admin panel
@@ -2450,18 +2497,8 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, HOST, PORT).start()
-    log.info("Server: http://%s:%s | bot: @%s | baza: %s", HOST, PORT, BOT_USERNAME, DB_PATH)
-
-    await bot.delete_webhook(drop_pending_updates=True)
-    backup_task = asyncio.create_task(backup_loop())  # har N soatda zaxira kanalga
-    remind_task = asyncio.create_task(rm_loop())      # yechib olish bildirishnomasi
-    try:
-        await dp.start_polling(bot)
-    finally:
-        backup_task.cancel()
-        remind_task.cancel()
-        await runner.cleanup()
-        await bot.session.close()
+    log.info("Server: http://%s:%s | baza: %s", HOST, PORT, DB_PATH)
+    return runner
 
 
 if __name__ == "__main__":
