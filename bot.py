@@ -37,6 +37,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 # Railway'da WEBAPP_URL yozilmasa, Railway bergan domen avtomatik olinadi
 WEBAPP_URL = (os.getenv("WEBAPP_URL")
               or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else "")
+              or os.getenv("RENDER_EXTERNAL_URL", "")  # Render manzili avtomatik
               ).strip().rstrip("/")
 APP_SHORT = os.getenv("APP_SHORT", "").strip()      # BotFather /newapp dagi short name (bo'sh bo'lsa ?start= havola ishlatiladi)
 HOST = os.getenv("HOST", "0.0.0.0")

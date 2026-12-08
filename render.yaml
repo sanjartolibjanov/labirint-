@@ -1,0 +1,29 @@
+# Render Blueprint: Render → New → Blueprint → shu repozitoriyani tanlang → Apply.
+# Apply paytida faqat BOT_TOKEN va ADMIN_ID so'raladi, qolgani avtomatik.
+# Mini app manzili Render beradigan RENDER_EXTERNAL_URL dan olinadi.
+services:
+  - type: web
+    name: labirint
+    runtime: python
+    plan: starter            # bepul tarif uxlab qoladi va disk bermaydi — bot to'xtab qoladi
+    region: frankfurt
+    branch: main
+    autoDeploy: true
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    numInstances: 1          # bitta token = bitta nusxa
+    disk:
+      name: data
+      mountPath: /data       # baza shu yerda: deployda o'chmaydi
+      sizeGB: 1
+    envVars:
+      - key: BOT_TOKEN
+        sync: false          # Apply paytida so'raladi: @BotFather tokeni
+      - key: ADMIN_ID
+        sync: false          # Telegram ID raqamingiz
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: TZ
+        value: Asia/Tashkent
+      - key: DATA_DIR
+        value: /data
